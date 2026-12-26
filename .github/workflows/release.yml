@@ -5,21 +5,28 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
       - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
-  REPOS: "ghcr.io/cosanet/cosanet"
+  IMAGE: ghcr.io/${{ github.repository }}
+
+# Never cancel a publish in progress; a queued one waits.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-image:
-    name: "Build OCI image"
+  build:
+    name: "Build (${{ matrix.platform }})"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
       packages: write
-      attestations: write
-      id-token: write
-
     strategy:
       fail-fast: false
       matrix:
@@ -28,127 +35,137 @@ jobs:
             os: ubuntu-latest
           - platform: linux/arm64
             os: ubuntu-24.04-arm
-    outputs:
-      RAW_IMG_TAGS: ${{ steps.define-targets.outputs.RAW_IMG_TAGS }}
+            pr_skip: true
     steps:
-      - uses: actions/checkout@v4
-      - name: Define TARGETS
-        id: define-targets
+      - name: Skip non-amd64 on pull requests
+        if: github.event_name == 'pull_request' && matrix.pr_skip
+        run: echo "Skipping ${{ matrix.platform }} on PR"
+
+      - if: github.event_name != 'pull_request' || !matrix.pr_skip
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: vars
+        if: github.event_name != 'pull_request' || !matrix.pr_skip
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          PLATFORM=${{ matrix.platform }}
-          PLATFORM_PAIR=${PLATFORM//\//-}
-          echo "PLATFORM_PAIR=$PLATFORM_PAIR" | tee -a $GITHUB_OUTPUT >> $GITHUB_ENV
+          {
+            echo "ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "slug=${PLATFORM//\//-}"
+            echo "sha=${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
 
-          IMG_TAGS="latest"
+      - if: github.event_name != 'pull_request' || !matrix.pr_skip
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-          if [ ${GITHUB_REF_TYPE:-} == 'tag' -a -n "$(echo $GITHUB_REF_NAME | grep -iE '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.-]+)?$')" ]; then
-            TAG=${GITHUB_REF_NAME#v}
-            RELEASE=""
-            case "$TAG" in
-              *-*)
-                RELEASE="-${TAG#*-}"
-                ;;
-            esac
-            SEMVER_CORE="${TAG%%-*}"
-            IMG_TAGS="${IMG_TAGS} $TAG ${SEMVER_CORE%.*}${RELEASE} ${SEMVER_CORE%%.*}${RELEASE}"
-          fi
-          echo RAW_IMG_TAGS="$IMG_TAGS" | tee -a $GITHUB_OUTPUT >> $GITHUB_ENV
-
-          echo "Targets:"
-          TARGETS=""
-          PLATFORM_TAGS=""
-          for REPO in $REPOS; do
-            for IMG_TAG in $IMG_TAGS; do
-              PLATFORM_TAGS="${PLATFORM_TAGS},${IMG_TAG}-$PLATFORM_PAIR"
-              TARGETS="${TARGETS},${REPO}:${IMG_TAG}-$PLATFORM_PAIR"
-              echo "- ${REPO}:${IMG_TAG}-$PLATFORM_PAIR"
-            done
-          done
-          echo PLATFORM_TAGS=${PLATFORM_TAGS#,} | tee -a $GITHUB_OUTPUT >> $GITHUB_ENV
-          echo TARGETS=${TARGETS#,} | tee -a $GITHUB_OUTPUT >>$GITHUB_ENV
-
-          MODULE=$(grep module go.mod | cut -d\  -f2)
-          BINBASE=${MODULE##*/}
-          VERSION=${VERSION:-$GITHUB_REF_NAME}
-          VERSION=${VERSION:-v0.0.0}
-          COMMIT_HASH="$(git rev-parse --short HEAD 2>/dev/null)"
-          COMMIT_HASH=${COMMIT_HASH:-00000000}
-          DIRTY=$(git diff --quiet 2>/dev/null || echo '-dirty')
-          BUILD_TIMESTAMP=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-
-          echo "VERSION=${VERSION}" | tee -a $GITHUB_OUTPUT >>$GITHUB_ENV
-          echo "COMMIT_HASH=${COMMIT_HASH}${DIRTY}" | tee -a $GITHUB_OUTPUT >>$GITHUB_ENV
-          echo "BUILD_TIMESTAMP=${BUILD_TIMESTAMP}" | tee -a $GITHUB_OUTPUT >>$GITHUB_ENV
-
-      - uses: docker/setup-buildx-action@v3.10.0
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3.4.0
+      - if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v6.15.0
+      - id: build
+        if: github.event_name != 'pull_request' || !matrix.pr_skip
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          build-args: |
-            BUILD_TIMESTAMP=${{ env.BUILD_TIMESTAMP }}
-            COMMIT_HASH=${{ env.COMMIT_HASH }}
-            PROJECT_URL=${{ github.event.repository.html_url }}
-            VERSION=${{ env.VERSION }}
-          push: true
-          tags: ${{ env.TARGETS }}
           platforms: ${{ matrix.platform }}
-          provenance: false
-          sbom: false
+          build-args: |
+            VERSION=${{ github.ref_type == 'tag' && github.ref_name || format('sha-{0}', steps.vars.outputs.sha) }}
+            COMMIT_HASH=${{ steps.vars.outputs.sha }}
+            BUILD_TIMESTAMP=${{ steps.vars.outputs.ts }}
+            PROJECT_URL=${{ github.server_url }}/${{ github.repository }}
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || '' }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ steps.vars.outputs.slug }}
+          cache-to: type=gha,mode=max,scope=${{ steps.vars.outputs.slug }}
 
-      - name: Summary
+      - if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          echo "✅ Docker image created:" | tee -a $GITHUB_STEP_SUMMARY
-          for TGT in ${TARGETS//,/\ }; do
-            echo " - $TGT" | tee -a $GITHUB_STEP_SUMMARY
-          done
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
 
-  merge-images:
-    name: "Merge platform images into one"
-    needs: build-image
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ steps.vars.outputs.slug }}
+          path: digests/*
+          retention-days: 1
+
+  merge:
+    name: "Merge, sign, and publish"
+    needs: build
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       packages: write
-      attestations: write
       id-token: write
-
     steps:
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Merge images
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{major}},enable=${{ !contains(github.ref_name, '-') }}
+            type=match,pattern=v\d+\.\d+\.\d+-(alpha|beta|rc),group=1
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+            type=raw,value=sha-{{sha}},enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - working-directory: digests
+        env:
+          ISSUER: https://token.actions.githubusercontent.com
+          IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
         run: |
-          for IMG_TAG in ${{ needs.build-image.outputs.RAW_IMG_TAGS }}; do
-            for REPO in $REPOS; do
-              TGT=${REPO}:${IMG_TAG}
-
-              docker manifest create $TGT \
-                $TGT-linux-amd64 \
-                $TGT-linux-arm64
-
-              docker manifest annotate $TGT $TGT-linux-amd64 --os linux --arch amd64
-              docker manifest annotate $TGT $TGT-linux-arm64 --os linux --arch arm64
-
-              docker manifest push $TGT
-
-              echo "merged image $TGT" | tee -a $GITHUB_STEP_SUMMARY
-            done
+          set -euo pipefail
+          refs=()
+          for d in *; do refs+=("${IMAGE}@sha256:${d}"); done
+          # One digest per matrix platform prevents publishing a partial single-arch index.
+          (( ${#refs[@]} == 2 )) || { echo "expected 2 platform digests, got ${#refs[@]}"; exit 1; }
+          # Scratch tag required by imagetools; public tags only move after cosign verifies.
+          docker buildx imagetools create --metadata-file "${RUNNER_TEMP}/index.json" -t "${IMAGE}:unsigned-staging" "${refs[@]}"
+          digest=$(jq -re '."containerimage.descriptor".digest' "${RUNNER_TEMP}/index.json")
+          cosign sign --yes --recursive "${IMAGE}@${digest}"
+          cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "${IMAGE}@${digest}" > /dev/null
+          mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create "${tags[@]}" "${IMAGE}@${digest}"
+          for tag in $(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON"); do
+            got=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)
+            [[ "$got" == "$digest" ]] || { echo "::error::${tag} is ${got}, expected ${digest}"; exit 1; }
+            echo "signed ${tag} @ ${digest}" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      - uses: "marvinpinto/action-automatic-releases@latest"
-        with:
-          repo_token: "${{ secrets.GITHUB_TOKEN }}"
-          prerelease: false
+      - name: Create GitHub release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "${flags[@]}"

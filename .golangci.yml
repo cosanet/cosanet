@@ -1,0 +1,23 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - gocritic
+    - gosec
+    - misspell
+    - noctx
+    - unconvert
+  settings:
+    gocritic:
+      # The kernel closes the netns handle when the process exits.
+      disabled-checks: [exitAfterDefer]
+    gosec:
+      excludes:
+        - G104 # duplicate of errcheck
+        - G304 # paths are constants under /proc/net
+        - G703 # the CRI socket path comes from the operator
+  exclusions:
+    presets:
+      - std-error-handling
