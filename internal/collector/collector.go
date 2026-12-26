@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +17,6 @@ import (
 	"github.com/cosanet/cosanet/internal/procnet_2l_parser"
 	"github.com/cosanet/cosanet/internal/procnet_v6_parser"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/ti-mo/conntrack"
 	"github.com/vishvananda/netns"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -261,6 +261,19 @@ func (c *CosanetCollector) collectStatsInNETNS(info PodInfo, ch chan<- prometheu
 
 }
 
+// readConntrackSysctl reads a value for the network namespace of the calling thread.
+func readConntrackSysctl(name string) (float64, error) {
+	raw, err := os.ReadFile("/proc/sys/net/netfilter/" + name)
+	if err != nil {
+		return 0, fmt.Errorf("read conntrack sysctl: %w", err)
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse conntrack sysctl %s: %w", name, err)
+	}
+	return value, nil
+}
+
 func (c *CosanetCollector) collectAndEmitConntrackStats(info PodInfo, ch chan<- prometheus.Metric) error {
 	dynamic_labels := []string{
 		"cosanet_node",
@@ -281,13 +294,11 @@ func (c *CosanetCollector) collectAndEmitConntrackStats(info PodInfo, ch chan<- 
 		dynamic_values = append(dynamic_values, ctrlref.Kind, ctrlref.Name)
 	}
 
-	cntck, err := conntrack.Dial(nil)
+	entries, err := readConntrackSysctl("nf_conntrack_count")
 	if err != nil {
 		return err
 	}
-	defer cntck.Close()
-
-	statsg, err := cntck.StatsGlobal()
+	maxEntries, err := readConntrackSysctl("nf_conntrack_max")
 	if err != nil {
 		return err
 	}
@@ -299,7 +310,7 @@ func (c *CosanetCollector) collectAndEmitConntrackStats(info PodInfo, ch chan<- 
 			nil,
 		),
 		prometheus.UntypedValue,
-		float64(statsg.Entries),
+		entries,
 		dynamic_values...,
 	)
 	ch <- prometheus.MustNewConstMetric(
@@ -310,7 +321,7 @@ func (c *CosanetCollector) collectAndEmitConntrackStats(info PodInfo, ch chan<- 
 			nil,
 		),
 		prometheus.UntypedValue,
-		float64(statsg.MaxEntries),
+		maxEntries,
 		dynamic_values...,
 	)
 	return nil

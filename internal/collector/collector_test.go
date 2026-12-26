@@ -4,39 +4,36 @@ import (
 	"os"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/cosanet/cosanet/internal/controller_resolver"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netns"
 	corev1 "k8s.io/api/core/v1"
 )
 
-type unresolved struct {
-	controller_resolver.PodControllerResolver
-}
-
-func (unresolved) GetControllerForUid(string) (*controller_resolver.PodControllerRef, bool) {
-	return nil, false
-}
-
-// mdlayher/netlink v1.10.0 to v1.11.2 never return from this query.
-func TestConntrackStatsReturn(t *testing.T) {
+func TestConntrackStatsFollowTheNETNS(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("needs CAP_NET_ADMIN")
+		t.Skip("needs CAP_SYS_ADMIN")
 	}
-	c := &CosanetCollector{controller_resolver: unresolved{}}
+	runtime.LockOSThread()
+	own, err := netns.New()
+	require.NoError(t, err)
+	defer own.Close()
+
+	c := &CosanetCollector{controller_resolver: resolverFunc(func() {})}
 	ch := make(chan prometheus.Metric, 2)
-	errCh := make(chan error, 1)
-	go func() { errCh <- c.collectAndEmitConntrackStats(PodInfo{}, ch) }()
-	select {
-	case err := <-errCh:
-		require.NoError(t, err)
-		require.Len(t, ch, 2)
-	case <-time.After(5 * time.Second):
-		t.Fatal("conntrack stats query did not return")
-	}
+	require.NoError(t, c.collectAndEmitConntrackStats(PodInfo{}, ch))
+	require.Zero(t, metricValue(t, <-ch), "a new namespace has no entry")
+	require.Positive(t, metricValue(t, <-ch), "the table has a maximum size")
+}
+
+func metricValue(t *testing.T, m prometheus.Metric) float64 {
+	t.Helper()
+	var out dto.Metric
+	require.NoError(t, m.Write(&out))
+	return out.GetUntyped().GetValue()
 }
 
 func TestHostMetricsComeFromInitNETNS(t *testing.T) {
