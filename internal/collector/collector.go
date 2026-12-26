@@ -23,6 +23,9 @@ import (
 	criruntime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
+// With hostPID, PID 1 is the node's init and lives in the node's network namespace.
+const hostInitPID = 1
+
 type PodInfo struct {
 	PID       int
 	UID       string
@@ -125,45 +128,52 @@ func (c *CosanetCollector) CollectFromMainThread(ch chan<- prometheus.Metric) {
 			)
 			continue
 		}
-		nsHandle, err := netns.GetFromPid(info.PID)
-		if err != nil {
-			slog.Error(
-				"failed to get network namespace for PID",
-				slog.Int("pid", info.PID),
-				slog.Any("err", err),
-			)
-			continue
-		}
-
-		if err := netns.Set(nsHandle); err != nil {
-			slog.Error(
-				"failed to switch to network namespace",
-				slog.Int("pid", info.PID),
-				slog.Any("err", err),
-			)
-			nsHandle.Close()
-			continue
-		}
-
-		c.collectStatsInNETNS(info, ch)
-		if err := netns.Set(origns); err != nil {
-			slog.Error(
-				"failed to switch back to the original network namespace",
-				slog.Any("err", err),
-			)
-			os.Exit(1)
-		}
-		nsHandle.Close()
+		c.collectStatsInNETNSOfPID(origns, info, ch)
 	}
 	if c.options.CollectHost.Enabled {
-		c.collectStatsInNETNS(
+		c.collectStatsInNETNSOfPID(
+			origns,
 			PodInfo{
+				PID:       hostInitPID,
 				Namespace: "HOST",
 				netNSPath: "HOST",
 				netNSName: "HOST",
 			},
 			ch,
 		)
+	}
+}
+
+// collectStatsInNETNSOfPID collects from the network namespace of info.PID, then
+// returns to origns.
+func (c *CosanetCollector) collectStatsInNETNSOfPID(origns netns.NsHandle, info PodInfo, ch chan<- prometheus.Metric) {
+	nsHandle, err := netns.GetFromPid(info.PID)
+	if err != nil {
+		slog.Error(
+			"failed to get network namespace for PID",
+			slog.Int("pid", info.PID),
+			slog.Any("err", err),
+		)
+		return
+	}
+	defer nsHandle.Close()
+
+	if err := netns.Set(nsHandle); err != nil {
+		slog.Error(
+			"failed to switch to network namespace",
+			slog.Int("pid", info.PID),
+			slog.Any("err", err),
+		)
+		return
+	}
+
+	c.collectStatsInNETNS(info, ch)
+	if err := netns.Set(origns); err != nil {
+		slog.Error(
+			"failed to switch back to the original network namespace",
+			slog.Any("err", err),
+		)
+		os.Exit(1)
 	}
 }
 

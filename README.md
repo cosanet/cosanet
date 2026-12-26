@@ -57,6 +57,8 @@ All metrics are labeled with:
 - `cosanet_namespace`: Pod namespace
 - `cosanet_netnsname`: Network namespace name (`HOST` for host network)
 
+The series with `cosanet_namespace="HOST"` and an empty `cosanet_pod` describe the node itself. They need `hostPID: true`.
+
 Per proto stats also have the following labels:
 
 - `cosanet_ipversion`: `ipv4` or `ipv6`
