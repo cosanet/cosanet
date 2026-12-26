@@ -198,7 +198,8 @@ func main() {
 	http.HandleFunc("/", indexHandler)
 	go func() {
 		slog.Info("Exporter running", slog.String("address", opts.ListenAddr+"/metrics"))
-		err := http.ListenAndServe(opts.ListenAddr, nil)
+		server := &http.Server{Addr: opts.ListenAddr, ReadHeaderTimeout: 10 * time.Second}
+		err := server.ListenAndServe()
 		if err != nil {
 			slog.Error("Exporter failed", slog.Any("err", err))
 			os.Exit(1)
@@ -210,35 +211,25 @@ func main() {
 
 	for collectRequest := range collectRequestChan {
 		if time.Since(cacheTimestamp) > opts.CacheDuration || len(metricsCache) == 0 {
-			metricsChan := make(chan prometheus.Metric)
-			metricTemp := []prometheus.Metric{
-				prometheus.MustNewConstMetric(
-					prometheus.NewDesc(
-						"cosanet_build_info",
-						"A metric with a constant '1' value labeled by version, revision, build_date, builder and project_url from which cosanet was built.",
-						[]string{"version", "revision", "build_date", "builder", "project_url", "goarch", "goos", "goversion"},
-						nil,
-					),
-					prometheus.UntypedValue,
-					1,
-					Version,
-					CommitHash,
-					BuildTimestamp,
-					Builder,
-					ProjectURL,
-					runtime.GOARCH,
-					runtime.GOOS,
-					runtime.Version(),
+			buildInfo := prometheus.MustNewConstMetric(
+				prometheus.NewDesc(
+					"cosanet_build_info",
+					"A metric with a constant '1' value labeled by version, revision, build_date, builder and project_url from which cosanet was built.",
+					[]string{"version", "revision", "build_date", "builder", "project_url", "goarch", "goos", "goversion"},
+					nil,
 				),
-			}
-			go func() {
-				for m := range metricsChan {
-					metricTemp = append(metricTemp, m)
-				}
-			}()
-			collector.CollectFromMainThread(metricsChan)
-			close(metricsChan)
-			metricsCache = metricTemp
+				prometheus.UntypedValue,
+				1,
+				Version,
+				CommitHash,
+				BuildTimestamp,
+				Builder,
+				ProjectURL,
+				runtime.GOARCH,
+				runtime.GOOS,
+				runtime.Version(),
+			)
+			metricsCache = append([]prometheus.Metric{buildInfo}, gather(collector.CollectFromMainThread)...)
 			cacheTimestamp = time.Now()
 		}
 		for _, m := range metricsCache {
@@ -249,9 +240,26 @@ func main() {
 
 }
 
+// gather runs collect on the calling thread and returns every metric it sent.
+func gather(collect func(chan<- prometheus.Metric)) []prometheus.Metric {
+	var metrics []prometheus.Metric
+	ch := make(chan prometheus.Metric)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for m := range ch {
+			metrics = append(metrics, m)
+		}
+	}()
+	collect(ch)
+	close(ch)
+	<-done
+	return metrics
+}
+
 func indexHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(`<html>
+	_, _ = w.Write([]byte(`<html>
 <head><title>Cosanet Exporter ` + Version + `</title></head>
 <body>
 	<h1>Cosanet Exporter ` + Version + `</h1>

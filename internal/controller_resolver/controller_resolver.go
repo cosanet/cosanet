@@ -77,16 +77,32 @@ func checkClientHasPermission(clientset kubernetes.Interface) (bool, []error) {
 	// List ReplicaSets in all namespaces
 	_, err = clientset.AppsV1().ReplicaSets("").List(ctx, metav1.ListOptions{Limit: 1})
 	if err != nil {
-		errors = append(errors, fmt.Errorf("failed to list pods: %w", err))
+		errors = append(errors, fmt.Errorf("failed to list replicasets: %w", err))
 	}
 
 	// List Jobs in all namespaces
 	_, err = clientset.BatchV1().Jobs("").List(ctx, metav1.ListOptions{Limit: 1})
 	if err != nil {
-		errors = append(errors, fmt.Errorf("failed to list pods: %w", err))
+		errors = append(errors, fmt.Errorf("failed to list jobs: %w", err))
 	}
 
 	return len(errors) == 0, errors
+}
+
+// isOnWatchedNode reports whether a pod scheduled on podNode must be resolved.
+// Without a known nodename, every scheduled pod is.
+func isOnWatchedNode(nodename, podNode string) bool {
+	return podNode != "" && (nodename == "" || podNode == nodename)
+}
+
+// podFromDeleteEvent returns nil when the event carries no pod. After a missed
+// delete, the informer sends a tombstone instead of the pod itself.
+func podFromDeleteEvent(obj any) *corev1.Pod {
+	if tombstone, ok := obj.(kubecache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	pod, _ := obj.(*corev1.Pod)
+	return pod
 }
 
 // NewResolver constructs a Resolver that can determine the top-level controller
@@ -130,7 +146,7 @@ func NewResolver(opts *ResolverOptions) PodControllerResolver {
 
 		// 750 seems a reasonable amount to protect the api server without consuming that much RAM
 		parentCache: cache.New(
-			cache.AsLRU[string, *PodControllerRef](lru.WithCapacity(getInt(opts.PodCacheCapacity, 750))),
+			cache.AsLRU[string, *PodControllerRef](lru.WithCapacity(getInt(opts.ParentCacheCapacity, 750))),
 		),
 
 		// 500 is a reasonable pods count per nodes
@@ -144,16 +160,13 @@ func NewResolver(opts *ResolverOptions) PodControllerResolver {
 	factory := informers.NewSharedInformerFactory(clientset, 0)
 	podInformer := factory.Core().V1().Pods().Informer()
 
-	// If node name is missing, don't filter on node
-	allNodes := opts.Nodename != ""
-
-	podInformer.AddEventHandler(kubecache.ResourceEventHandlerFuncs{
+	_, err = podInformer.AddEventHandler(kubecache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			pod := obj.(*corev1.Pod)
 			if pod.Status.Phase != corev1.PodRunning && pod.Status.Phase != corev1.PodPending {
 				return
 			}
-			if !allNodes && pod.Spec.NodeName != opts.Nodename || pod.Spec.NodeName == "" {
+			if !isOnWatchedNode(opts.Nodename, pod.Spec.NodeName) {
 				return
 			}
 			_, err := r.ResolvePodControllerRef(pod)
@@ -173,8 +186,8 @@ func NewResolver(opts *ResolverOptions) PodControllerResolver {
 				return
 			}
 			if oldPod.ResourceVersion != pod.ResourceVersion {
-				podHasJustBeenAssigned := oldPod.Spec.NodeName == "" && pod.Spec.NodeName != ""
-				if podHasJustBeenAssigned && (pod.Spec.NodeName == opts.Nodename || allNodes) {
+				podHasJustBeenAssigned := oldPod.Spec.NodeName == ""
+				if podHasJustBeenAssigned && isOnWatchedNode(opts.Nodename, pod.Spec.NodeName) {
 					_, err := r.ResolvePodControllerRef(pod)
 					if err != nil {
 						slog.Warn(
@@ -188,10 +201,12 @@ func NewResolver(opts *ResolverOptions) PodControllerResolver {
 			}
 		},
 		DeleteFunc: func(obj interface{}) {
-			pod := obj.(*corev1.Pod)
-			r.RemovePodControllerRef(pod)
+			r.RemovePodControllerRef(podFromDeleteEvent(obj))
 		},
 	})
+	if err != nil {
+		panic(fmt.Errorf("failed to register pod event handler: %w", err))
+	}
 
 	stopCh := make(chan struct{})
 	factory.Start(stopCh)

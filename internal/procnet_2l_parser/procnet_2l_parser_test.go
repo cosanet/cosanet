@@ -66,7 +66,7 @@ func TestParse2LFromScanner_ScannerErrorPropagated(t *testing.T) {
 	r := strings.NewReader("TcpExt: SyncookiesSent\nTcpExt: 10\n")
 	scanner := bufio.NewScanner(r)
 	// Simulate scanner error by closing the reader early
-	scanner.Err() // No error, but for completeness
+	require.NoError(t, scanner.Err())
 	result, err := parse2LFromScanner(scanner)
 	assert.NoError(t, err)
 	assert.NotNil(t, result)

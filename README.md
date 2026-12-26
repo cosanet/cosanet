@@ -46,7 +46,7 @@ Following metrics will be exposed by default on `:9156/metrics`:
 - `cosanet_proc_net_snmp_*`: SNMP stats from `/proc/net/snmp`
 - `cosanet_proc_net_snmp6_*`: SNMPv6 stats from `/proc/net/snmp6`
 - `cosanet_proc_net_netstat_*`: Netstat stats from `/proc/net/netstat`
-- `cosanet_proc_net_<proto>`: per socket protocol states from `/proc/net/{tcp,udp,icmp,udplite,icmp}{,6}`
+- `cosanet_proc_net_<proto>`: per socket protocol states from `/proc/net/{tcp,udp,icmp,udplite,raw}{,6}`
 
 For detailed information about the available counters, see the official kernel documentation: [SNMP Counters](https://docs.kernel.org/networking/snmp_counter.html).
 
@@ -75,7 +75,7 @@ If cosanet's service account has get, list, and watch permission on replicasets,
 
 ```bash
 helm repo add cosanet https://cosanet.github.io/charts
-helm install cosanet cosanet
+helm install cosanet cosanet/cosanet
 ```
 
 ## Configuration
@@ -114,7 +114,7 @@ Example usage:
 ./cosanet \
   -listen=:9156 \
   -verbosity=debug \
-  -collector.perproto.enable=1 \
+  -collector.sockproto.enabled=1 \
   -collector.pod-filter="^default/.*$" \
   -collector.netstat.metric-include ^Tcp \
   -collector.host-metrics.enabled=f \
@@ -166,7 +166,7 @@ Below is a list of metrics exposed by Cosanet, grouped by their source:
 
 ### Prerequisites
 
-- Go 1.26.10+
+- Go 1.27.5+
 - Linux (requires network namespace support)
 - k3s cluster locally
 
