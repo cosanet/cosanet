@@ -28,7 +28,7 @@ Note that due to the way it works, it has security considerations:
 
 ## Architecture
 
-Cosanet uses the [prometheus/client_golang](https://github.com/prometheus/client_golang) library to expose metrics. It leverages [vishvananda/netns](https://github.com/vishvananda/netns) to switch network namespaces and [ti-mo/conntrack](https://github.com/ti-mo/conntrack) for conntrack stats. The collector runs on the main OS thread to safely switch namespaces.
+Cosanet uses the [prometheus/client_golang](https://github.com/prometheus/client_golang) library to expose metrics. It leverages [vishvananda/netns](https://github.com/vishvananda/netns) to switch network namespaces and reads conntrack stats from `/proc/sys/net/netfilter`, which needs the `nf_conntrack` kernel module loaded. The collector runs on the main OS thread to safely switch namespaces.
 
 > [!IMPORTANT]
 > Due to golang architecture, note the following
@@ -199,6 +199,5 @@ This project is licensed under the MIT License.
 
 - [Prometheus](https://prometheus.io/)
 - [Go](https://golang.org/)
-- [conntrack](https://github.com/ti-mo/conntrack)
 - [vishvananda/netns](https://github.com/vishvananda/netns)
 - [cakturk/go-netstat](https://github.com/cakturk/go-netstat)
